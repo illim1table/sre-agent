@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SRE Agent - Kubernetes 智能故障处理助手</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- ── Sidebar ── -->
+<aside id="sidebar">
+  <div id="sidebar-header">
+    <h2>SRE Agent</h2>
+    <span class="badge">v0.2</span>
+  </div>
+
+  <div id="session-controls">
+    <div class="session-actions-row">
+      <button id="btn-new-session" onclick="newSession()">+ 新建 Session</button>
+      <button id="btn-delete-mode" class="danger-outline" onclick="toggleDeleteMode()">删除 Session</button>
+    </div>
+    <div id="delete-action-bar" style="display:none">
+      <span id="delete-count">已选 0 项</span>
+      <button id="btn-delete-confirm" class="danger" onclick="confirmDeleteSessions()">确认删除</button>
+      <button id="btn-delete-cancel" onclick="cancelDeleteMode()">取消</button>
+    </div>
+    <div id="current-session-display">
+      <label>Session ID</label>
+      <code id="session-id-text" onclick="copySessionId()" title="点击复制"></code>
+    </div>
+  </div>
+
+  <div id="session-list">
+    <h3>历史会话</h3>
+    <div id="session-list-items"></div>
+  </div>
+
+  <div id="sidebar-footer">
+    <small>SRE Agent &copy; 2026</small>
+  </div>
+</aside>
+
+<!-- ── Main Content ── -->
+<main id="main">
+
+  <!-- Tab bar -->
+  <nav id="tabs">
+    <button class="tab active" data-tab="chat">Chat</button>
+    <button class="tab" data-tab="steps">Steps</button>
+    <button class="tab" data-tab="tool-result">Tool Result</button>
+    <button class="tab" data-tab="command">Command</button>
+    <button class="tab" data-tab="llm-settings">LLM Settings</button>
+  </nav>
+
+  <!-- ── Chat Panel ── -->
+  <section id="panel-chat" class="panel active">
+    <div id="chat-input-area">
+      <div class="form-row">
+        <input type="text" id="chat-message" placeholder="输入告警信息，例如：大量 502/504，upstream timeout..."
+               onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat();}">
+      </div>
+      <div class="form-row-inline">
+        <input type="text" id="chat-namespace" placeholder="K8s Namespace" style="flex:1">
+        <input type="text" id="chat-environment" placeholder="环境 (prod / staging / dev)" style="flex:1">
+        <input type="text" id="chat-ingress-ns" placeholder="Ingress 命名空间（默认 ingress-nginx）" style="flex:1">
+        <button id="btn-send" onclick="sendChat()">发送</button>
+      </div>
+    </div>
+    <div id="chat-output"></div>
+  </section>
+
+  <!-- ── Steps Panel ── -->
+  <section id="panel-steps" class="panel">
+    <div id="steps-toolbar">
+      <button onclick="selectAllSteps()">全选</button>
+      <button onclick="deselectAllSteps()">取消全选</button>
+      <span class="spacer"></span>
+      <input type="text" id="approve-ticket" placeholder="Ticket (如 INC123)" style="width:150px">
+      <input type="text" id="approve-reason" placeholder="原因" style="width:180px">
+      <button id="btn-approve" class="primary" onclick="approveSteps()">/approve 批准选中</button>
+      <button id="btn-reject" class="danger" onclick="rejectSteps()">/reject 拒绝选中</button>
+    </div>
+    <div id="steps-table-wrapper">
+      <div id="resolution-banner" style="display:none"></div>
+      <table id="steps-table">
+        <thead>
+          <tr>
+            <th><input type="checkbox" id="select-all-checkbox" onchange="toggleAllSteps(this)"></th>
+            <th>#</th>
+            <th>Type</th>
+            <th>Tool</th>
+            <th>Risk</th>
+            <th>Scope</th>
+            <th>Command / Query</th>
+            <th>Success Criteria</th>
+            <th>Rollback</th>
+            <th>Status</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody id="steps-tbody"></tbody>
+      </table>
+    </div>
+    <div id="steps-empty" class="empty-hint">暂无步骤。请先在 Chat 面板发送告警。</div>
+
+    <!-- Approval result -->
+    <div id="approval-result" style="display:none">
+      <h3>审批结果 — JSON Lines 事件</h3>
+      <pre id="approval-events"></pre>
+      <h3>待人工执行清单</h3>
+      <pre id="approval-manifest"></pre>
+    </div>
+  </section>
+
+  <!-- ── Tool Result Panel ── -->
+  <section id="panel-tool-result" class="panel">
+    <div class="form-row-inline">
+      <label>Step #</label>
+      <select id="tool-result-step"></select>
+      <label>Exit Code</label>
+      <input type="number" id="tool-result-exit-code" value="0" style="width:80px">
+    </div>
+    <div class="form-row">
+      <label>stdout <small>(完整粘贴，自动截断展示)</small></label>
+      <textarea id="tool-result-stdout" rows="4" placeholder="粘贴 kubectl/PromQL/LogQL 输出..."></textarea>
+    </div>
+    <div class="form-row">
+      <label>stderr</label>
+      <textarea id="tool-result-stderr" rows="2" placeholder="错误输出（可选）"></textarea>
+    </div>
+    <button id="btn-tool-result" onclick="submitToolResult()">提交 Tool Result</button>
+    <div id="tool-result-feedback"></div>
+  </section>
+
+  <!-- ── Command Panel ── -->
+  <section id="panel-command" class="panel">
+    <div class="form-row">
+      <input type="text" id="command-input" placeholder="/policy show   |   /policy set allowed_actions=read,scale   |   /pause   |   /resume   |   /abort"
+             onkeydown="if(event.key==='Enter'){event.preventDefault();sendCommand();}">
+      <button onclick="sendCommand()">执行命令</button>
+    </div>
+    <div id="command-result"></div>
+  </section>
+
+  <!-- ── LLM Settings Panel ── -->
+  <section id="panel-llm-settings" class="panel">
+    <div class="settings-card">
+      <h3>LLM 提供方配置</h3>
+      <p class="settings-hint">选择 AI 模型提供方。API Key 仅保存在服务端内存中，不会写入数据库或返回前端。</p>
+
+      <div class="form-row">
+        <label>Provider</label>
+        <select id="llm-provider">
+          <option value="local">local（本地规则引擎，无需 Key）</option>
+          <option value="deepseek">DeepSeek（OpenAI 兼容）</option>
+          <option value="openai">OpenAI GPT（OpenAI 官方）</option>
+        </select>
+      </div>
+
+      <div class="form-row">
+        <label>Base URL <small>（可选，默认使用官方地址）</small></label>
+        <input type="text" id="llm-base-url" placeholder="例如: https://api.deepseek.com/v1 或自定义代理">
+      </div>
+
+      <div class="form-row">
+        <label>API Key <small>（仅服务端内存保存，重启后需重新输入）</small></label>
+        <input type="password" id="llm-api-key" placeholder="sk-...">
+        <div class="key-status" id="llm-key-status"></div>
+      </div>
+
+      <div class="form-row">
+        <label>Model <small>（例如: deepseek-chat / gpt-4o-mini / gpt-4o）</small></label>
+        <input type="text" id="llm-model" placeholder="deepseek-chat">
+      </div>
+
+      <div class="settings-actions">
+        <button id="btn-save-llm" class="primary" onclick="saveLLMConfig()">保存配置</button>
+        <button id="btn-clear-key" class="danger" onclick="clearAPIKey()">清除 API Key</button>
+        <span class="settings-feedback" id="llm-feedback"></span>
+      </div>
+
+      <div class="risk-notice">
+        <strong>安全提示：</strong>API Key 仅用于本服务与 LLM 提供方之间的通信，不会写入数据库或日志。请确保服务仅在本机或受信任网络内运行，风险自担。
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
