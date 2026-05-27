@@ -1,0 +1,89 @@
+============================================================
+SRE Agent 项目 → GitHub 仓库移植指南
+============================================================
+
+当前状态：Git 已初始化，首次提交已完成（35 个文件）
+
+============================================================
+Step 1：安装 GitHub CLI
+============================================================
+
+管理员 PowerShell 中执行：
+
+  winget install --id GitHub.cli
+
+或从 https://cli.github.com/ 下载安装包。
+
+验证安装：
+
+  gh --version
+
+============================================================
+Step 2：登录 GitHub 账号
+============================================================
+
+  gh auth login
+
+交互式选择：
+  - What account do you want to log into? → GitHub.com
+  - What is your preferred protocol for Git operations? → HTTPS
+  - Authenticate Git with your GitHub credentials? → Yes
+  - How would you like to authenticate GitHub CLI? → Login with a web browser
+
+浏览器会自动打开，完成授权即可。
+
+验证登录：
+
+  gh auth status
+
+============================================================
+Step 3：创建 GitHub 远程仓库
+============================================================
+
+在项目根目录（SRE_Agent）的终端中执行：
+
+  gh repo create sre-agent --public --source=. --remote=origin --push
+
+参数说明：
+  --public       公开仓库（如需要私有仓库改为 --private）
+  --source=.     将当前目录作为代码源
+  --remote=origin 添加名为 origin 的远程
+  --push         创建后立即推送
+
+等价于以下三步手动操作：
+
+  # 3a. 在 GitHub 网页端创建新仓库（不要勾选 README / .gitignore / LICENSE）
+  # 3b. 添加远程
+  git remote add origin https://github.com/illim1table/sre-agent.git
+  # 3c. 推送
+  git branch -M master main
+  git push -u origin main
+
+============================================================
+Step 4：验证
+============================================================
+
+推送成功后，浏览器打开你的 GitHub 仓库地址，确认：
+  - 35 个文件上传成功
+  - README.md 正确渲染
+  - agent.db / __pycache__ / .claude 未出现在仓库中（.gitignore 生效）
+  - 提交信息显示正确
+
+============================================================
+补充说明
+============================================================
+
+【已排除的文件（.gitignore）】
+  __pycache__/     Python 编译缓存
+  *.pyc            编译文件
+  *.db             SQLite 数据库（含会话数据，不应入库）
+  .claude/         Claude Code 内部配置
+  .env             环境变量（含密钥）
+
+【Git 用户配置（仅本仓库）】
+  user.name  = 林磊
+  user.email = linlei200111@gmail.com
+
+若需修改，执行：
+  git config user.name  "你的名字"
+  git config user.email "你的邮箱"
