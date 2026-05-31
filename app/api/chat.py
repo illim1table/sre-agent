@@ -18,7 +18,7 @@ router = APIRouter()
 
 # 加载 SYSTEM_PROMPT.txt
 import os
-_SYSTEM_PROMPT_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "SYSTEM_PROMPT.txt")
+_SYSTEM_PROMPT_PATH = os.path.join(os.path.dirname(__file__), "..", "system_prompt.txt")
 with open(_SYSTEM_PROMPT_PATH, "r", encoding="utf-8") as f:
     SYSTEM_PROMPT = f.read()
 

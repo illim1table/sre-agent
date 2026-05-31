@@ -12,7 +12,7 @@
 <aside id="sidebar">
   <div id="sidebar-header">
     <h2>SRE Agent</h2>
-    <span class="badge">v0.2</span>
+    <span class="badge">v0.4</span>
   </div>
 
   <div id="session-controls">
@@ -48,9 +48,10 @@
   <nav id="tabs">
     <button class="tab active" data-tab="chat">Chat</button>
     <button class="tab" data-tab="steps">Steps</button>
+    <button class="tab" data-tab="react-trace">ReAct Trace</button>
     <button class="tab" data-tab="tool-result">Tool Result</button>
     <button class="tab" data-tab="command">Command</button>
-    <button class="tab" data-tab="llm-settings">LLM Settings</button>
+    <button class="tab" data-tab="settings">Settings</button>
   </nav>
 
   <!-- ── Chat Panel ── -->
@@ -64,7 +65,8 @@
         <input type="text" id="chat-namespace" placeholder="K8s Namespace" style="flex:1">
         <input type="text" id="chat-environment" placeholder="环境 (prod / staging / dev)" style="flex:1">
         <input type="text" id="chat-ingress-ns" placeholder="Ingress 命名空间（默认 ingress-nginx）" style="flex:1">
-        <button id="btn-send" onclick="sendChat()">发送</button>
+        <button id="btn-send" class="primary" onclick="sendChat()">发送</button>
+        <span id="chat-mode-indicator" style="font-size:11px;color:var(--muted);white-space:nowrap"></span>
       </div>
     </div>
     <div id="chat-output"></div>
@@ -113,6 +115,28 @@
     </div>
   </section>
 
+  <!-- ── ReAct Trace Panel ── -->
+  <section id="panel-react-trace" class="panel">
+    <div id="react-trace-toolbar">
+      <span class="react-status" id="react-status">待启动</span>
+      <span class="spacer"></span>
+      <button onclick="loadReactTrace()">刷新 Trace</button>
+    </div>
+    <div id="react-trace-container">
+      <div id="react-trace-empty" class="empty-hint">
+        尚未执行 ReAct 自主诊断。<br>
+        请在 Settings 面板中启用 ReAct 模式，然后在 Chat 面板中输入告警信息并点击发送。
+      </div>
+      <div id="react-live-view" style="display:none">
+        <div id="react-iterations"></div>
+      </div>
+    </div>
+    <div id="react-final-report" style="display:none">
+      <h3>最终诊断报告</h3>
+      <div id="react-final-content"></div>
+    </div>
+  </section>
+
   <!-- ── Tool Result Panel ── -->
   <section id="panel-tool-result" class="panel">
     <div class="form-row-inline">
@@ -143,46 +167,161 @@
     <div id="command-result"></div>
   </section>
 
-  <!-- ── LLM Settings Panel ── -->
-  <section id="panel-llm-settings" class="panel">
-    <div class="settings-card">
-      <h3>LLM 提供方配置</h3>
-      <p class="settings-hint">选择 AI 模型提供方。API Key 仅保存在服务端内存中，不会写入数据库或返回前端。</p>
+  <!-- ── Settings Panel ── -->
+  <section id="panel-settings" class="panel">
+    <div class="settings-grid">
 
-      <div class="form-row">
-        <label>Provider</label>
-        <select id="llm-provider">
-          <option value="local">local（本地规则引擎，无需 Key）</option>
-          <option value="deepseek">DeepSeek（OpenAI 兼容）</option>
-          <option value="openai">OpenAI GPT（OpenAI 官方）</option>
-        </select>
+      <!-- ═══ 1. Execution Mode ═══ -->
+      <div class="settings-card" id="settings-card-mode">
+        <h3>执行模式</h3>
+        <p class="settings-hint">选择诊断推理引擎。模板模式基于关键词匹配预设诊断流程，LLM 模式调用大模型进行动态推理。</p>
+        <div class="mode-selector">
+          <label class="mode-option active" id="mode-option-template">
+            <input type="radio" name="exec-mode" value="template" onchange="onExecModeChange()" checked>
+            <span class="mode-label">模板匹配</span>
+            <span class="mode-desc">本地规则引擎，无需 API Key，响应即时。基于告警关键词匹配预设 A-H 诊断模板。</span>
+          </label>
+          <label class="mode-option" id="mode-option-llm">
+            <input type="radio" name="exec-mode" value="llm" onchange="onExecModeChange()">
+            <span class="mode-label">LLM 推理</span>
+            <span class="mode-desc">调用 DeepSeek / OpenAI 等大模型，支持 ReAct 自主迭代诊断，动态推理能力强。</span>
+          </label>
+        </div>
       </div>
 
-      <div class="form-row">
-        <label>Base URL <small>（可选，默认使用官方地址）</small></label>
-        <input type="text" id="llm-base-url" placeholder="例如: https://api.deepseek.com/v1 或自定义代理">
+      <!-- ═══ 2. LLM Provider ═══ -->
+      <div class="settings-card" id="settings-card-llm">
+        <h3>LLM 提供方</h3>
+        <p class="settings-hint">选择 AI 模型提供方。API Key 仅保存在服务端内存中，不会写入数据库或返回前端。</p>
+
+        <div class="form-row">
+          <label>Provider</label>
+          <select id="llm-provider">
+            <option value="deepseek">DeepSeek（OpenAI 兼容）</option>
+            <option value="openai">OpenAI GPT（OpenAI 官方）</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label>Base URL <small>（可选，默认使用官方地址）</small></label>
+          <input type="text" id="llm-base-url" placeholder="例如: https://api.deepseek.com/v1 或自定义代理">
+        </div>
+
+        <div class="form-row">
+          <label>API Key <small>（仅服务端内存保存，重启后需重新输入）</small></label>
+          <input type="password" id="llm-api-key" placeholder="sk-...">
+          <div class="key-status" id="llm-key-status"></div>
+        </div>
+
+        <div class="form-row">
+          <label>Model <small>（例如: deepseek-chat / gpt-4o-mini / gpt-4o）</small></label>
+          <input type="text" id="llm-model" placeholder="deepseek-chat">
+        </div>
+
+        <div class="settings-actions">
+          <button id="btn-save-llm" class="primary" onclick="saveLLMConfig()">保存配置</button>
+          <button id="btn-clear-key" class="danger" onclick="clearAPIKey()">清除 API Key</button>
+          <span class="settings-feedback" id="llm-feedback"></span>
+        </div>
+
+        <div class="risk-notice">
+          <strong>安全提示：</strong>API Key 仅用于本服务与 LLM 提供方之间的通信，不会写入数据库或日志。请确保服务仅在本机或受信任网络内运行，风险自担。
+        </div>
       </div>
 
-      <div class="form-row">
-        <label>API Key <small>（仅服务端内存保存，重启后需重新输入）</small></label>
-        <input type="password" id="llm-api-key" placeholder="sk-...">
-        <div class="key-status" id="llm-key-status"></div>
+      <!-- ═══ 3. ReAct Configuration ═══ -->
+      <div class="settings-card" id="settings-card-react">
+        <h3>ReAct 自主诊断</h3>
+        <p class="settings-hint">启用后，Chat 面板的发送按钮将使用 ReAct 自主诊断模式。Agent 将迭代执行 Think → Act → Observe 循环，自主定位根因。</p>
+
+        <div class="form-row">
+          <label class="toggle-row" id="react-toggle-label">
+            <span>启用 ReAct 模式</span>
+            <input type="checkbox" id="react-enabled" onchange="onReactEnabledChange()">
+          </label>
+          <span class="field-hint" id="react-disabled-hint" style="display:none;color:var(--text-secondary)">需要先在执行模式中选择"LLM 推理"并配置 LLM 提供方</span>
+        </div>
+
+        <div id="react-settings-body">
+          <div class="settings-section-title">默认参数（可在 Chat 面板临时覆盖）</div>
+
+          <div class="form-row">
+            <label class="toggle-row">
+              <span>自动执行只读步骤</span>
+              <input type="checkbox" id="react-default-auto-read" checked>
+            </label>
+            <span class="field-hint">勾选后 kubectl describe / PromQL / LogQL 等只读操作无需人工审批即可自动执行</span>
+          </div>
+
+          <div class="form-row">
+            <label>默认最大迭代次数</label>
+            <div class="input-with-suffix">
+              <input type="number" id="react-default-max-iter" value="10" min="1" max="30" step="1">
+              <span class="suffix">次 (1–30)</span>
+            </div>
+            <span class="field-hint">达到上限后自动升级到人工处理</span>
+          </div>
+        </div>
       </div>
 
-      <div class="form-row">
-        <label>Model <small>（例如: deepseek-chat / gpt-4o-mini / gpt-4o）</small></label>
-        <input type="text" id="llm-model" placeholder="deepseek-chat">
+      <!-- ═══ 4. Safety Policy ═══ -->
+      <div class="settings-card" id="settings-card-policy">
+        <h3>安全策略</h3>
+        <p class="settings-hint">控制 Agent 的操作权限边界。修改后立即生效，也可通过 Command 面板 <code>/policy set</code> 命令设置。</p>
+
+        <div class="form-row">
+          <label>爆炸半径上限</label>
+          <select id="policy-blast-radius">
+            <option value="single-pod">single-pod — 仅允许影响单个 Pod</option>
+            <option value="single-deployment" selected>single-deployment — 允许影响单个 Deployment</option>
+            <option value="single-namespace">single-namespace — 允许影响单个命名空间</option>
+            <option value="multi-namespace">multi-namespace — 允许多命名空间</option>
+            <option value="cluster">cluster — 允许集群范围操作</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label>允许的动作类型</label>
+          <div class="tag-list" id="policy-allowed-tags">
+            <span class="policy-tag active" data-action="read" onclick="togglePolicyTag(this, 'allowed')">read</span>
+            <span class="policy-tag" data-action="scale" onclick="togglePolicyTag(this, 'allowed')">scale</span>
+            <span class="policy-tag" data-action="rollout_restart" onclick="togglePolicyTag(this, 'allowed')">rollout_restart</span>
+            <span class="policy-tag" data-action="rollout_undo" onclick="togglePolicyTag(this, 'allowed')">rollout_undo</span>
+            <span class="policy-tag" data-action="patch" onclick="togglePolicyTag(this, 'allowed')">patch</span>
+            <span class="policy-tag" data-action="apply" onclick="togglePolicyTag(this, 'allowed')">apply</span>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>需审批的动作</label>
+          <div class="tag-list" id="policy-approval-tags">
+            <span class="policy-tag active" data-action="scale" onclick="togglePolicyTag(this, 'approval')">scale</span>
+            <span class="policy-tag active" data-action="rollout_restart" onclick="togglePolicyTag(this, 'approval')">rollout_restart</span>
+            <span class="policy-tag active" data-action="rollout_undo" onclick="togglePolicyTag(this, 'approval')">rollout_undo</span>
+            <span class="policy-tag active" data-action="patch" onclick="togglePolicyTag(this, 'approval')">patch</span>
+            <span class="policy-tag active" data-action="apply" onclick="togglePolicyTag(this, 'approval')">apply</span>
+            <span class="policy-tag active" data-action="cordon" onclick="togglePolicyTag(this, 'approval')">cordon</span>
+            <span class="policy-tag active" data-action="drain" onclick="togglePolicyTag(this, 'approval')">drain</span>
+            <span class="policy-tag active" data-action="delete" onclick="togglePolicyTag(this, 'approval')">delete</span>
+            <span class="policy-tag active" data-action="restart" onclick="togglePolicyTag(this, 'approval')">restart</span>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="toggle-row">
+            <span>优先 dry-run</span>
+            <input type="checkbox" id="policy-dry-run" checked>
+          </label>
+          <span class="field-hint">变更类操作优先使用 --dry-run=client 预检</span>
+        </div>
+
+        <div class="settings-actions">
+          <button class="primary" onclick="savePolicySettings()">保存策略</button>
+          <button onclick="resetPolicyDefaults()">恢复默认</button>
+          <span class="settings-feedback" id="policy-feedback"></span>
+        </div>
       </div>
 
-      <div class="settings-actions">
-        <button id="btn-save-llm" class="primary" onclick="saveLLMConfig()">保存配置</button>
-        <button id="btn-clear-key" class="danger" onclick="clearAPIKey()">清除 API Key</button>
-        <span class="settings-feedback" id="llm-feedback"></span>
-      </div>
-
-      <div class="risk-notice">
-        <strong>安全提示：</strong>API Key 仅用于本服务与 LLM 提供方之间的通信，不会写入数据库或日志。请确保服务仅在本机或受信任网络内运行，风险自担。
-      </div>
     </div>
   </section>
 

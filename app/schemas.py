@@ -96,3 +96,36 @@ class LLMConfigResponse(BaseModel):
     base_url: str
     model: str
     has_api_key: bool = False  # 仅告知 key 是否已设置，绝不返回 key 值
+
+
+# ── ReAct Loop schemas ──
+
+class ReactChatRequest(BaseModel):
+    """ReAct 自主诊断模式请求。"""
+    session_id: Optional[str] = None
+    message: str
+    context: dict = Field(default_factory=dict)
+    max_iterations: int = Field(default=10, ge=1, le=30)
+    auto_approve_read: bool = True  # 自动批准低风险只读步骤
+
+
+class ReactTraceSchema(BaseModel):
+    """单次 ReAct 迭代的完整记录。"""
+    iteration: int
+    thought: str = ""
+    action: Optional[dict] = None  # {tool, type, risk, cmd, query}
+    exit_code: Optional[int] = None
+    stdout_snippet: str = ""
+    stderr_snippet: str = ""
+    observation_summary: str = ""
+    decision: str = "continue"  # continue | escalate | resolved
+
+
+class ReactLoopResponse(BaseModel):
+    """ReAct 循环完成后的汇总响应。"""
+    session_id: str
+    total_iterations: int
+    decision: str  # resolved | escalated | max_iterations
+    final_report: Optional[ChatResponse] = None
+    trace: list[ReactTraceSchema] = Field(default_factory=list)
+    message: str = ""

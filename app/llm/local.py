@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from app.llm.base import LLMProvider
+from app.llm.base import LLMProvider, LLMResponse
 
 # ── alert type detection ──────────────────────────────────────────────
 
@@ -733,6 +733,24 @@ class LocalRuleBasedProvider(LLMProvider):
 
     def __init__(self):
         pass
+
+    async def generate_react(
+        self,
+        messages: list[dict],
+        policy: dict,
+        context: dict,
+        react_system_prompt: str,
+        tools: list[dict] | None = None,
+    ) -> LLMResponse:
+        """Local provider 无法执行 ReAct 循环，直接返回 ESCALATE。"""
+        return LLMResponse.from_content("""THOUGHT:
+当前使用本地规则引擎（local provider），无法进行自主推理和迭代诊断。
+本地引擎仅支持单次模板匹配，不支持 ReAct 自主循环模式。
+
+DECISION: ESCALATE
+REASON: Local rule-based provider does not support autonomous ReAct mode. Please switch to DeepSeek or OpenAI provider in LLM Settings.
+ACTION_NEEDED: Configure a remote LLM provider (DeepSeek / OpenAI) in the LLM Settings tab and retry with autonomous mode.
+RISK: low""")
 
     async def generate(
         self,

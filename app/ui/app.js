@@ -12,7 +12,8 @@ const state = {
 document.addEventListener('DOMContentLoaded', () => {
   initTabs();
   loadSessions();
-  initLLMSettings();
+  initSettings();
+  loadReActDefaults();
 });
 
 // ── Tab switching ──
@@ -108,6 +109,7 @@ async function loadSessionDetail(id) {
     renderChatHistory(data.messages || []);
     renderStepsTable();
     populateToolResultSteps();
+    await loadSessionPolicy();
   } catch (e) {
     console.error('loadSessionDetail', e);
   }
@@ -243,9 +245,44 @@ function cancelDeleteMode() {
 }
 
 // ── Chat ──
+
+function getChatMode() {
+  const execMode = document.querySelector('input[name="exec-mode"]:checked')?.value || 'llm';
+  if (execMode === 'template') return 'template';
+  const reactSettings = loadReActSettings();
+  return reactSettings.enabled ? 'react' : 'llm';
+}
+
+function updateChatModeIndicator() {
+  const indicator = document.getElementById('chat-mode-indicator');
+  if (!indicator) return;
+  const mode = getChatMode();
+  if (mode === 'template') {
+    indicator.textContent = '模板匹配';
+    indicator.style.color = '#6b7280';
+  } else if (mode === 'react') {
+    indicator.textContent = 'LLM + ReAct';
+    indicator.style.color = '#2563eb';
+  } else {
+    indicator.textContent = 'LLM 推理';
+    indicator.style.color = '#7c3aed';
+  }
+}
+
 async function sendChat() {
+  const mode = getChatMode();
+  if (mode === 'react') {
+    await sendReactChat();
+  } else {
+    await sendOneShotChat();
+  }
+}
+
+async function sendOneShotChat() {
   const message = document.getElementById('chat-message').value.trim();
   if (!message) return;
+
+  if (!confirm('确定要发送此诊断请求吗？')) return;
 
   const namespace = document.getElementById('chat-namespace').value.trim();
   const environment = document.getElementById('chat-environment').value.trim();
@@ -254,7 +291,6 @@ async function sendChat() {
   document.getElementById('btn-send').disabled = true;
   document.getElementById('btn-send').textContent = '发送中…';
 
-  // Show user message immediately
   appendUserMessage(message);
 
   try {
@@ -273,17 +309,15 @@ async function sendChat() {
     }
     const data = await res.json();
 
-    // Update state
     state.sessionId = data.session_id;
     state.currentSteps = data.steps || [];
     state.lastAgentMessage = data;
     document.getElementById('session-id-text').textContent = data.session_id;
 
-    // Render
     appendAgentMessage(data);
     renderStepsTable();
     populateToolResultSteps();
-    await loadSessions(); // refresh session list
+    await loadSessions();
 
     document.getElementById('chat-message').value = '';
   } catch (e) {
@@ -571,6 +605,8 @@ async function approveSteps() {
   const selected = getSelectedSteps();
   if (!selected.length) { alert('请至少勾选一个步骤'); return; }
 
+  if (!confirm(`确定要批准并执行选中的 ${selected.length} 个步骤吗？`)) return;
+
   const ticket = document.getElementById('approve-ticket').value.trim();
   const reason = document.getElementById('approve-reason').value.trim();
 
@@ -585,6 +621,9 @@ async function rejectSteps() {
   if (!state.sessionId) { alert('请先选择一个 Session'); return; }
   const selected = getSelectedSteps();
   if (!selected.length) { alert('请至少勾选一个步骤'); return; }
+
+  if (!confirm(`确定要拒绝选中的 ${selected.length} 个步骤吗？`)) return;
+
   await executeCommand('/reject steps=' + selected.join(',') + ' reason="用户拒绝"');
 }
 
@@ -667,6 +706,8 @@ async function submitToolResult() {
   const stepNum = parseInt(document.getElementById('tool-result-step').value);
   if (!stepNum) { alert('请选择一个 Step'); return; }
 
+  if (!confirm(`确定要提交 Step ${stepNum} 的执行结果吗？`)) return;
+
   const exitCode = parseInt(document.getElementById('tool-result-exit-code').value) || 0;
   const stdout = document.getElementById('tool-result-stdout').value;
   const stderr = document.getElementById('tool-result-stderr').value;
@@ -723,6 +764,8 @@ async function sendCommand() {
   const cmd = document.getElementById('command-input').value.trim();
   if (!cmd) return;
 
+  if (!confirm(`确定要执行命令 "${cmd}" 吗？`)) return;
+
   const resultDiv = document.getElementById('command-result');
   try {
     const res = await fetch('/v1/command', {
@@ -763,14 +806,61 @@ async function sendCommand() {
   }
 }
 
-// ── LLM Settings ──
+// ── Settings ──
+
+// ═══ Constants ═══
+
 const PROVIDER_DEFAULTS = {
-  local:    { baseUrl: '',                         model: '' },
   deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   openai:   { baseUrl: 'https://api.openai.com/v1',   model: 'gpt-4o-mini' },
 };
 
-function initLLMSettings() {
+const POLICY_DEFAULTS = {
+  blastRadius: 'single-deployment',
+  allowedActions: ['read'],
+  approvalRequired: ['scale', 'rollout_restart', 'rollout_undo', 'patch', 'apply', 'cordon', 'drain', 'delete', 'restart'],
+  dryRunPreferred: true,
+};
+
+const REACT_DEFAULTS = {
+  enabled: false,
+  autoRead: true,
+  maxIter: 10,
+};
+
+// ═══ Init ═══
+
+function initSettings() {
+  // ── Restore execution mode from localStorage (survives page refresh) ──
+  const reactSettings = loadReActSettings();
+  if (reactSettings.execMode) {
+    const radio = document.querySelector(`input[name="exec-mode"][value="${reactSettings.execMode}"]`);
+    if (radio) radio.checked = true;
+  }
+
+  // ── Apply execution mode UI state ──
+  onExecModeChange();
+
+  // ── Restore LLM config from localStorage ──
+  const llmConfig = loadLLMConfig();
+  if (llmConfig.provider) {
+    document.getElementById('llm-provider').value = llmConfig.provider;
+  }
+  if (llmConfig.baseUrl) {
+    const baseUrlEl = document.getElementById('llm-base-url');
+    baseUrlEl.value = llmConfig.baseUrl;
+    baseUrlEl.dataset.userEdited = '1';
+  }
+  if (llmConfig.model) {
+    const modelEl = document.getElementById('llm-model');
+    modelEl.value = llmConfig.model;
+    modelEl.dataset.userEdited = '1';
+  }
+  if (llmConfig.apiKey) {
+    document.getElementById('llm-api-key').value = llmConfig.apiKey;
+  }
+
+  // ── LLM Provider dropdown ──
   const providerSelect = document.getElementById('llm-provider');
   providerSelect.addEventListener('change', () => {
     const provider = providerSelect.value;
@@ -778,7 +868,6 @@ function initLLMSettings() {
     const baseUrlEl = document.getElementById('llm-base-url');
     const modelEl = document.getElementById('llm-model');
 
-    // Auto-fill defaults unless user has typed a custom value
     if (!baseUrlEl.dataset.userEdited) {
       baseUrlEl.value = defaults.baseUrl || '';
       baseUrlEl.placeholder = defaults.baseUrl || '自定义 Base URL';
@@ -788,39 +877,142 @@ function initLLMSettings() {
       modelEl.placeholder = defaults.model || '模型名';
     }
 
-    // Toggle api key field
     const keyField = document.getElementById('llm-api-key');
-    if (provider === 'local') {
-      keyField.disabled = true;
-      keyField.placeholder = 'local 无需 API Key';
-    } else {
-      keyField.disabled = false;
-      keyField.placeholder = 'sk-...';
-    }
+    keyField.disabled = false;
+    keyField.placeholder = 'sk-...';
+    saveLLMConfig();
   });
 
-  // Track manual edits
   document.getElementById('llm-base-url').addEventListener('input', function () {
     this.dataset.userEdited = this.value.trim() ? '1' : '';
+    saveLLMConfig();
   });
   document.getElementById('llm-model').addEventListener('input', function () {
     this.dataset.userEdited = this.value.trim() ? '1' : '';
+    saveLLMConfig();
   });
+
+  document.getElementById('llm-api-key').addEventListener('input', function () {
+    saveLLMConfig();
+  });
+
+  // ── ReAct Settings from localStorage ──
+  // reactSettings already loaded above; re-use to avoid duplicate const
+  document.getElementById('react-enabled').checked = reactSettings.enabled;
+  document.getElementById('react-default-auto-read').checked = reactSettings.autoRead;
+  document.getElementById('react-default-max-iter').value = reactSettings.maxIter;
+
+  // Apply initial disabled state based on current exec mode
+  const initialExecMode = document.querySelector('input[name="exec-mode"]:checked')?.value || 'template';
+  if (initialExecMode === 'template') {
+    document.getElementById('react-enabled').disabled = true;
+    document.getElementById('react-enabled').checked = false;
+    document.getElementById('react-disabled-hint').style.display = '';
+    const toggleLabel = document.getElementById('react-toggle-label');
+    toggleLabel.style.opacity = '0.45';
+    toggleLabel.style.pointerEvents = 'none';
+    document.getElementById('react-settings-body').style.display = 'none';
+  }
+  onReactEnabledChange();
+  updateReActTabVisibility();
+
+  // ── Listen for ReAct setting changes ──
+  document.getElementById('react-enabled').addEventListener('change', () => {
+    onReactEnabledChange();
+    saveReActSettings();
+  });
+  document.getElementById('react-default-auto-read').addEventListener('change', () => saveReActSettings());
+  document.getElementById('react-default-max-iter').addEventListener('change', () => saveReActSettings());
+
+  // ── Policy init ──
+  loadPolicyUI();
 }
 
+// ═══ Execution Mode ═══
+
+function onExecModeChange() {
+  const mode = document.querySelector('input[name="exec-mode"]:checked')?.value || 'llm';
+  const llmCard = document.getElementById('settings-card-llm');
+  const optionTemplate = document.getElementById('mode-option-template');
+  const optionLLM = document.getElementById('mode-option-llm');
+  const reactCheckbox = document.getElementById('react-enabled');
+  const reactHint = document.getElementById('react-disabled-hint');
+  const reactToggleLabel = document.getElementById('react-toggle-label');
+
+  if (mode === 'template') {
+    llmCard.classList.add('section-disabled');
+    optionTemplate.classList.add('active');
+    optionLLM.classList.remove('active');
+    document.getElementById('llm-provider').value = 'deepseek';
+    document.getElementById('llm-api-key').disabled = true;
+    document.getElementById('llm-api-key').placeholder = '模板模式无需 API Key';
+    // Disable ReAct toggle
+    reactCheckbox.disabled = true;
+    reactCheckbox.checked = false;
+    reactHint.style.display = '';
+    reactToggleLabel.style.opacity = '0.45';
+    reactToggleLabel.style.pointerEvents = 'none';
+    document.getElementById('react-settings-body').style.display = 'none';
+  } else {
+    llmCard.classList.remove('section-disabled');
+    optionLLM.classList.add('active');
+    optionTemplate.classList.remove('active');
+    document.getElementById('llm-api-key').disabled = false;
+    document.getElementById('llm-api-key').placeholder = 'sk-...';
+
+    // Restore LLM config from localStorage (survives template→llm switch)
+    const llmConfig = loadLLMConfig();
+    if (llmConfig.provider) {
+      document.getElementById('llm-provider').value = llmConfig.provider;
+    }
+    if (llmConfig.baseUrl) {
+      const baseEl = document.getElementById('llm-base-url');
+      baseEl.value = llmConfig.baseUrl;
+      baseEl.dataset.userEdited = '1';
+    }
+    if (llmConfig.model) {
+      const modelEl = document.getElementById('llm-model');
+      modelEl.value = llmConfig.model;
+      modelEl.dataset.userEdited = '1';
+    }
+    if (llmConfig.apiKey) {
+      document.getElementById('llm-api-key').value = llmConfig.apiKey;
+    }
+
+    // Enable ReAct toggle
+    reactCheckbox.disabled = false;
+    reactHint.style.display = 'none';
+    reactToggleLabel.style.opacity = '';
+    reactToggleLabel.style.pointerEvents = '';
+    onReactEnabledChange();
+  }
+  updateChatModeIndicator();
+  updateReActTabVisibility();
+
+  // Persist exec mode to localStorage so it survives page refresh
+  try {
+    const settings = loadReActSettings();
+    settings.execMode = mode;
+    localStorage.setItem('sre-agent-react-settings', JSON.stringify(settings));
+  } catch (_) {}
+}
+
+// ═══ LLM Provider (existing logic, unchanged) ═══
+
 function resetLLMConfigUI() {
-  document.getElementById('llm-provider').value = 'local';
+  document.getElementById('llm-provider').value = 'deepseek';
   document.getElementById('llm-base-url').value = '';
   document.getElementById('llm-base-url').dataset.userEdited = '';
   document.getElementById('llm-api-key').value = '';
   document.getElementById('llm-api-key').disabled = true;
-  document.getElementById('llm-api-key').placeholder = 'local 无需 API Key';
+  document.getElementById('llm-api-key').placeholder = '模板模式无需 API Key';
   document.getElementById('llm-model').value = '';
   document.getElementById('llm-model').dataset.userEdited = '';
   document.getElementById('llm-key-status').textContent = '';
   document.getElementById('llm-key-status').className = 'key-status';
   document.getElementById('llm-feedback').textContent = '';
   document.getElementById('llm-feedback').className = 'settings-feedback';
+  saveLLMConfig();
 }
 
 async function loadLLMConfig() {
@@ -831,31 +1023,28 @@ async function loadLLMConfig() {
     if (!res.ok) { resetLLMConfigUI(); return; }
     const data = await res.json();
 
-    document.getElementById('llm-provider').value = data.provider || 'local';
+    document.getElementById('llm-provider').value = data.provider || 'deepseek';
     document.getElementById('llm-base-url').value = data.base_url || '';
     document.getElementById('llm-base-url').dataset.userEdited = data.base_url ? '1' : '';
     document.getElementById('llm-model').value = data.model || '';
     document.getElementById('llm-model').dataset.userEdited = data.model ? '1' : '';
 
-    // Key status
+    // Update execution mode radio — always LLM if we have a saved config
+    document.querySelector('input[name="exec-mode"][value="llm"]').checked = true;
+    onExecModeChange();
+
     const keyStatus = document.getElementById('llm-key-status');
     if (data.has_api_key) {
       keyStatus.textContent = 'API Key 已设置（仅内存）';
       keyStatus.className = 'key-status has-key';
     } else {
-      keyStatus.textContent = data.provider !== 'local' ? '未设置 API Key' : '';
+      keyStatus.textContent = '未设置 API Key';
       keyStatus.className = 'key-status';
     }
 
-    // Toggle key field
     const keyField = document.getElementById('llm-api-key');
-    if (data.provider === 'local') {
-      keyField.disabled = true;
-      keyField.placeholder = 'local 无需 API Key';
-    } else {
-      keyField.disabled = false;
-      keyField.placeholder = 'sk-...';
-    }
+    keyField.disabled = false;
+    keyField.placeholder = 'sk-...';
 
     document.getElementById('llm-feedback').textContent = '';
     document.getElementById('llm-feedback').className = 'settings-feedback';
@@ -866,6 +1055,8 @@ async function loadLLMConfig() {
 
 async function saveLLMConfig() {
   if (!state.sessionId) { alert('请先创建一个 Session（发送一条消息即可自动创建）'); return; }
+
+  if (!confirm('确定要保存 LLM 配置吗？')) return;
 
   const provider = document.getElementById('llm-provider').value;
   const baseUrl = document.getElementById('llm-base-url').value.trim();
@@ -894,12 +1085,13 @@ async function saveLLMConfig() {
     }
     const data = await res.json();
 
-    // Update UI
     document.getElementById('llm-key-status').textContent = data.has_api_key ? 'API Key 已设置（仅内存）' : '';
     document.getElementById('llm-key-status').className = data.has_api_key ? 'key-status has-key' : 'key-status';
-
-    // Clear key field after save (don't show it)
     document.getElementById('llm-api-key').value = '';
+
+    // Update execution mode — always LLM after saving config
+    document.querySelector('input[name="exec-mode"][value="llm"]').checked = true;
+    onExecModeChange();
 
     feedback.textContent = '配置已保存' + (data.has_api_key ? '（含 API Key）' : '');
     feedback.className = 'settings-feedback success';
@@ -938,6 +1130,7 @@ async function clearAPIKey() {
     document.getElementById('llm-api-key').value = '';
     document.getElementById('llm-key-status').textContent = 'API Key 已清除';
     document.getElementById('llm-key-status').className = 'key-status';
+    saveLLMConfig();
 
     feedback.textContent = 'API Key 已清除';
     feedback.className = 'settings-feedback success';
@@ -946,4 +1139,634 @@ async function clearAPIKey() {
     feedback.textContent = '清除失败: ' + e.message;
     feedback.className = 'settings-feedback error';
   }
+}
+
+// ═══ ReAct Settings (localStorage) ═══
+
+function loadReActSettings() {
+  try {
+    const raw = localStorage.getItem('sre-agent-react-settings');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return { ...REACT_DEFAULTS, ...parsed };
+    }
+  } catch (_) {}
+  return { ...REACT_DEFAULTS };
+}
+
+function saveReActSettings() {
+  const settings = loadReActSettings();
+  settings.enabled = document.getElementById('react-enabled').checked;
+  settings.autoRead = document.getElementById('react-default-auto-read').checked;
+  settings.maxIter = parseInt(document.getElementById('react-default-max-iter').value) || 10;
+  try {
+    localStorage.setItem('sre-agent-react-settings', JSON.stringify(settings));
+  } catch (_) {}
+  updateChatModeIndicator();
+}
+
+// ═══ LLM Config Persistence (localStorage) ═══
+
+const LLM_CONFIG_DEFAULTS = {
+  provider: '',
+  baseUrl: '',
+  model: '',
+  apiKey: '',
+};
+
+function loadLLMConfig() {
+  try {
+    const raw = localStorage.getItem('sre-agent-llm-config');
+    if (raw) {
+      return { ...LLM_CONFIG_DEFAULTS, ...JSON.parse(raw) };
+    }
+  } catch (_) {}
+  return { ...LLM_CONFIG_DEFAULTS };
+}
+
+function saveLLMConfig() {
+  const config = {
+    provider: document.getElementById('llm-provider').value,
+    baseUrl: document.getElementById('llm-base-url').value.trim(),
+    model: document.getElementById('llm-model').value.trim(),
+    apiKey: document.getElementById('llm-api-key').value.trim(),
+  };
+  try {
+    localStorage.setItem('sre-agent-llm-config', JSON.stringify(config));
+  } catch (_) {}
+}
+
+function onReactEnabledChange() {
+  const enabled = document.getElementById('react-enabled').checked;
+  const body = document.getElementById('react-settings-body');
+  if (enabled) {
+    body.style.display = '';
+  } else {
+    body.style.display = 'none';
+  }
+  updateChatModeIndicator();
+  updateReActTabVisibility();
+}
+
+function loadReActDefaults() {
+  updateChatModeIndicator();
+  updateReActTabVisibility();
+}
+
+function updateReActTabVisibility() {
+  const execMode = document.querySelector('input[name="exec-mode"]:checked')?.value || 'template';
+  const reactEnabled = document.getElementById('react-enabled').checked;
+  const shouldShow = execMode === 'llm' && reactEnabled;
+  const reactTab = document.querySelector('[data-tab="react-trace"]');
+  if (reactTab) {
+    reactTab.style.display = shouldShow ? '' : 'none';
+  }
+  // If ReAct Trace tab is currently active but should be hidden, switch to Chat
+  if (!shouldShow && document.getElementById('panel-react-trace').classList.contains('active')) {
+    switchToTab('chat');
+  }
+}
+
+// ═══ Safety Policy UI ═══
+
+function togglePolicyTag(el, group) {
+  el.classList.toggle('active');
+}
+
+function getPolicyTags(prefix) {
+  const tags = document.querySelectorAll(`#policy-${prefix}-tags .policy-tag.active`);
+  return Array.from(tags).map(t => t.dataset.action);
+}
+
+function setPolicyTags(prefix, actions) {
+  const tags = document.querySelectorAll(`#policy-${prefix}-tags .policy-tag`);
+  tags.forEach(t => {
+    if (actions.includes(t.dataset.action)) {
+      t.classList.add('active');
+    } else {
+      t.classList.remove('active');
+    }
+  });
+}
+
+function loadPolicyUI() {
+  // Start with defaults — actual session policy is loaded via loadSessionPolicy()
+  document.getElementById('policy-blast-radius').value = POLICY_DEFAULTS.blastRadius;
+  document.getElementById('policy-dry-run').checked = POLICY_DEFAULTS.dryRunPreferred;
+  setPolicyTags('allowed', POLICY_DEFAULTS.allowedActions);
+  setPolicyTags('approval', POLICY_DEFAULTS.approvalRequired);
+}
+
+async function loadSessionPolicy() {
+  if (!state.sessionId) { loadPolicyUI(); return; }
+  try {
+    const res = await fetch('/v1/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: state.sessionId, command: '/policy show' }),
+    });
+    if (!res.ok) { loadPolicyUI(); return; }
+    const data = await res.json();
+    const parsed = data.parsed || {};
+
+    if (parsed.max_blast_radius) {
+      document.getElementById('policy-blast-radius').value = parsed.max_blast_radius;
+    }
+    if (parsed.allowed_actions) {
+      setPolicyTags('allowed', parsed.allowed_actions);
+    }
+    if (parsed.approval_required) {
+      setPolicyTags('approval', parsed.approval_required);
+    }
+    if (parsed.dry_run_preferred !== undefined) {
+      document.getElementById('policy-dry-run').checked = parsed.dry_run_preferred;
+    }
+  } catch (e) {
+    console.error('loadSessionPolicy', e);
+  }
+}
+
+async function savePolicySettings() {
+  if (!state.sessionId) {
+    alert('请先创建一个 Session（发送一条消息即可自动创建）');
+    return;
+  }
+
+  if (!confirm('确定要保存安全策略吗？此修改将立即生效。')) return;
+
+  const blastRadius = document.getElementById('policy-blast-radius').value;
+  const allowed = getPolicyTags('allowed').join(',');
+  const approval = getPolicyTags('approval').join(',');
+  const dryRun = document.getElementById('policy-dry-run').checked;
+
+  const feedback = document.getElementById('policy-feedback');
+
+  // Build /policy set commands — send multiple if needed
+  const commands = [];
+  commands.push(`/policy set max_blast_radius=${blastRadius}`);
+  commands.push(`/policy set allowed_actions=${allowed || 'read'}`);
+  commands.push(`/policy set approval_required=${approval || 'none'}`);
+  commands.push(`/policy set dry_run_preferred=${dryRun}`);
+
+  let allOk = true;
+  for (const cmd of commands) {
+    try {
+      const res = await fetch('/v1/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: state.sessionId, command: cmd }),
+      });
+      if (!res.ok) {
+        allOk = false;
+        console.error('Policy command failed:', cmd);
+      }
+    } catch (e) {
+      allOk = false;
+      console.error('Policy command error:', cmd, e);
+    }
+  }
+
+  if (allOk) {
+    feedback.textContent = '策略已保存';
+    feedback.className = 'settings-feedback success';
+  } else {
+    feedback.textContent = '部分策略保存失败，请查看控制台';
+    feedback.className = 'settings-feedback error';
+  }
+  setTimeout(() => { feedback.textContent = ''; feedback.className = 'settings-feedback'; }, 3000);
+}
+
+function resetPolicyDefaults() {
+  document.getElementById('policy-blast-radius').value = POLICY_DEFAULTS.blastRadius;
+  document.getElementById('policy-dry-run').checked = POLICY_DEFAULTS.dryRunPreferred;
+  setPolicyTags('allowed', POLICY_DEFAULTS.allowedActions);
+  setPolicyTags('approval', POLICY_DEFAULTS.approvalRequired);
+
+  const feedback = document.getElementById('policy-feedback');
+  feedback.textContent = '已恢复默认值（需点击"保存策略"生效）';
+  feedback.className = 'settings-feedback success';
+  setTimeout(() => { feedback.textContent = ''; feedback.className = 'settings-feedback'; }, 3000);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// ReAct Autonomous Mode
+// ═══════════════════════════════════════════════════════════════════════
+
+let reactAbortController = null;
+
+async function sendReactChat() {
+  const message = document.getElementById('chat-message').value.trim();
+  if (!message) return;
+
+  if (!confirm('确定要启动 ReAct 自主诊断吗？')) return;
+
+  const reactSettings = loadReActSettings();
+  if (!reactSettings.enabled) {
+    alert('ReAct 自主诊断已在 Settings 中禁用。请前往 Settings 面板启用后重试。');
+    return;
+  }
+
+  const namespace = document.getElementById('chat-namespace').value.trim();
+  const environment = document.getElementById('chat-environment').value.trim();
+  const ingressNs = document.getElementById('chat-ingress-ns').value.trim() || 'ingress-nginx';
+  const autoApproveRead = reactSettings.autoRead;
+  const maxIter = reactSettings.maxIter;
+
+  // UI prep
+  document.getElementById('btn-send').disabled = true;
+  document.getElementById('btn-send').textContent = 'ReAct 诊断中…';
+  appendUserMessage(message);
+
+  // Show ReAct panel
+  switchToTab('react-trace');
+  const liveView = document.getElementById('react-live-view');
+  const empty = document.getElementById('react-trace-empty');
+  const iterations = document.getElementById('react-iterations');
+  const finalReport = document.getElementById('react-final-report');
+  liveView.style.display = 'block';
+  empty.style.display = 'none';
+  iterations.innerHTML = '';
+  finalReport.style.display = 'none';
+  document.getElementById('react-final-content').innerHTML = '';
+
+  setReactStatus('running', '诊断中…');
+
+  // Abort previous
+  if (reactAbortController) { reactAbortController.abort(); }
+  reactAbortController = new AbortController();
+
+  try {
+    const res = await fetch('/v1/chat/react', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: state.sessionId || null,
+        message: message,
+        context: { namespace, environment, ingress_ns: ingressNs },
+        max_iterations: maxIter,
+        auto_approve_read: autoApproveRead,
+      }),
+      signal: reactAbortController.signal,
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+
+    // SSE reader
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      let eventType = '';
+      let eventData = '';
+
+      for (const line of lines) {
+        if (line.startsWith('event: ')) {
+          eventType = line.slice(7).trim();
+        } else if (line.startsWith('data: ')) {
+          eventData = line.slice(6);
+        } else if (line === '' && eventType && eventData) {
+          try {
+            const data = JSON.parse(eventData);
+            handleReactEvent(eventType, data);
+          } catch (_) {}
+          eventType = '';
+          eventData = '';
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      const iterations = document.getElementById('react-iterations');
+      iterations.innerHTML += `<div class="react-error">ReAct 循环失败: ${escapeHtml(e.message)}</div>`;
+      setReactStatus('error', '失败');
+    }
+  } finally {
+    document.getElementById('btn-send').disabled = false;
+    document.getElementById('btn-send').textContent = '发送';
+    document.getElementById('chat-message').value = '';
+    reactAbortController = null;
+    await loadSessions();
+  }
+}
+
+function handleReactEvent(type, data) {
+  const iterations = document.getElementById('react-iterations');
+
+  switch (type) {
+    case 'loop_start':
+      state.sessionId = data.session_id;
+      document.getElementById('session-id-text').textContent = data.session_id;
+      break;
+
+    case 'iteration_start':
+      iterations.innerHTML += `
+        <div class="react-iteration" id="iter-${data.iteration}">
+          <div class="react-iter-header">
+            <span class="iter-num">Iteration #${data.iteration}</span>
+            <span class="iter-phase phase-think">Thinking</span>
+          </div>
+        </div>`;
+      document.getElementById('react-trace-container').scrollTop =
+        document.getElementById('react-trace-container').scrollHeight;
+      break;
+
+    case 'phase': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      const phaseEl = iterEl.querySelector('.iter-phase');
+      if (phaseEl) {
+        phaseEl.textContent = data.phase;
+        phaseEl.className = 'iter-phase phase-' + data.phase;
+      }
+      break;
+    }
+
+    case 'thought': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      const existing = iterEl.querySelector('.react-thought');
+      if (existing) existing.remove();
+      const thought = document.createElement('div');
+      thought.className = 'react-thought';
+      thought.textContent = data.reasoning;
+      // Insert after header
+      const header = iterEl.querySelector('.react-iter-header');
+      if (header) header.after(thought);
+      else iterEl.appendChild(thought);
+      break;
+    }
+
+    case 'action': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      const action = data.action || {};
+      const cmdOrQuery = action.cmd || action.query || '';
+      const div = document.createElement('div');
+      div.className = 'react-action';
+      div.innerHTML = `<span class="action-label">  Action: ${escapeHtml(action.tool || '?')}</span>
+        <div class="action-detail">
+          <span class="action-tag tag-tool">${escapeHtml(action.tool || '?')}</span>
+          <span class="action-tag tag-type">${escapeHtml(action.type || '?')}</span>
+          <span class="action-tag tag-risk">${escapeHtml(action.risk || '?')}</span>
+        </div>
+        ${cmdOrQuery ? `<div class="tag-cmd" style="margin-top:6px">${escapeHtml(cmdOrQuery)}</div>` : ''}`;
+      iterEl.appendChild(div);
+      break;
+    }
+
+    case 'step_start': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      const div = document.createElement('div');
+      div.className = 'react-action';
+      div.style.background = '#eff6ff';
+      div.innerHTML = `<span class="action-label" style="color:#2563eb">  Executing: ${escapeHtml(data.cmd || '')}</span>`;
+      iterEl.appendChild(div);
+      break;
+    }
+
+    case 'observation':
+    case 'step_result': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      const exitOk = data.exit_code === 0;
+      const div = document.createElement('div');
+      div.className = 'react-observation';
+      div.innerHTML = `<span class="obs-label">  Observation</span>
+        <div class="obs-exit ${exitOk ? 'ok' : 'fail'}">exit_code: ${data.exit_code}</div>
+        ${data.formatted ? `<pre>${escapeHtml(data.formatted)}</pre>` : ''}
+        ${data.stdout_snippet ? `<pre>${escapeHtml(data.stdout_snippet)}</pre>` : ''}
+        ${data.stderr_snippet ? `<pre style="border-left:3px solid var(--danger)">${escapeHtml(data.stderr_snippet)}</pre>` : ''}`;
+      iterEl.appendChild(div);
+      break;
+    }
+
+    case 'action_blocked': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) return;
+      iterEl.classList.add('blocked');
+      const div = document.createElement('div');
+      div.className = 'react-escalation';
+      div.innerHTML = `<span class="esc-label">  Blocked by Policy</span>
+        <div class="esc-detail">${escapeHtml(data.reason)}</div>`;
+      iterEl.appendChild(div);
+      break;
+    }
+
+    case 'escalation': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) {
+        // create a standalone escalation card
+        iterations.innerHTML += `
+          <div class="react-iteration escalation" id="iter-${data.iteration}">
+            <div class="react-iter-header">
+              <span class="iter-num">Iteration #${data.iteration}</span>
+              <span class="iter-phase phase-escalate">Escalated</span>
+            </div>
+            <div class="react-escalation">
+              <span class="esc-label">  Human Intervention Required</span>
+              <div class="esc-detail"><strong>Reason:</strong> ${escapeHtml(data.reason || '')}</div>
+              ${data.action_needed ? `<div class="esc-detail"><strong>Action Needed:</strong> ${escapeHtml(data.action_needed)}</div>` : ''}
+              ${data.risk ? `<div class="esc-detail"><strong>Risk:</strong> ${escapeHtml(data.risk)}</div>` : ''}
+            </div>
+          </div>`;
+      } else {
+        iterEl.classList.add('escalation');
+        const phase = iterEl.querySelector('.iter-phase');
+        if (phase) { phase.textContent = 'Escalated'; phase.className = 'iter-phase phase-escalate'; }
+        const div = document.createElement('div');
+        div.className = 'react-escalation';
+        div.innerHTML = `<span class="esc-label">  Human Intervention Required</span>
+          <div class="esc-detail"><strong>Reason:</strong> ${escapeHtml(data.reason || '')}</div>
+          ${data.action_needed ? `<div class="esc-detail"><strong>Action Needed:</strong> ${escapeHtml(data.action_needed)}</div>` : ''}`;
+        iterEl.appendChild(div);
+      }
+      setReactStatus('escalated', '需人工介入');
+      break;
+    }
+
+    case 'resolved': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      if (!iterEl) {
+        iterations.innerHTML += `
+          <div class="react-iteration resolved" id="iter-${data.iteration}">
+            <div class="react-iter-header">
+              <span class="iter-num">Iteration #${data.iteration}</span>
+              <span class="iter-phase phase-resolved">Resolved</span>
+            </div>
+            <div class="react-resolution">
+              <span class="res-label">  Diagnosis Complete</span>
+              Confidence: ${escapeHtml(data.confidence || 'medium')}
+            </div>
+          </div>`;
+      } else {
+        iterEl.classList.add('resolved');
+        const phase = iterEl.querySelector('.iter-phase');
+        if (phase) { phase.textContent = 'Resolved'; phase.className = 'iter-phase phase-resolved'; }
+      }
+
+      // Render final report
+      if (data.sections) {
+        renderReactFinalReport(data);
+      }
+
+      // Update steps
+      if (data.steps && data.steps.length) {
+        state.currentSteps = data.steps.map(s => ({ ...s, status: 'pending' }));
+        renderStepsTable();
+        populateToolResultSteps();
+      }
+
+      setReactStatus('resolved', `已解决 (confidence: ${data.confidence || 'medium'})`);
+      break;
+    }
+
+    case 'error': {
+      const iterEl = document.getElementById('iter-' + data.iteration);
+      const el = iterEl || iterations;
+      const div = document.createElement('div');
+      div.className = 'react-error';
+      div.textContent = 'Error: ' + (data.message || 'Unknown error');
+      el.appendChild(div);
+      break;
+    }
+
+    case 'loop_end':
+      // final status already set by resolved/escalation/max_iterations
+      document.getElementById('react-trace-container').scrollTop =
+        document.getElementById('react-trace-container').scrollHeight;
+      break;
+  }
+}
+
+function setReactStatus(status, text) {
+  const el = document.getElementById('react-status');
+  el.textContent = text;
+  el.className = 'react-status ' + status;
+}
+
+function renderReactFinalReport(data) {
+  const container = document.getElementById('react-final-report');
+  const content = document.getElementById('react-final-content');
+  container.style.display = 'block';
+
+  const sectionLabels = {
+    A: '事件摘要', B: '补充信息', C: '止血建议', D: '证据采集计划',
+    E: '决策树', F: '根因候选', G: '修复与改进', H: '执行计划',
+  };
+
+  let html = '';
+  const sections = data.sections || {};
+  for (const label of 'ABCDEFGH'.split('')) {
+    const text = sections[label] || '';
+    if (!text.trim()) continue;
+    html += `<div class="section-block">
+      <div class="section-label">${label}. ${sectionLabels[label] || ''}</div>
+      <div class="section-body">${formatContent(text)}</div>
+    </div>`;
+  }
+  content.innerHTML = html;
+}
+
+async function loadReactTrace() {
+  if (!state.sessionId) {
+    document.getElementById('react-trace-empty').style.display = 'block';
+    return;
+  }
+
+  try {
+    const res = await fetch('/v1/react/traces/' + encodeURIComponent(state.sessionId));
+    if (!res.ok) {
+      document.getElementById('react-trace-empty').style.display = 'block';
+      return;
+    }
+    const data = await res.json();
+
+    const iterations = document.getElementById('react-iterations');
+    const empty = document.getElementById('react-trace-empty');
+    const liveView = document.getElementById('react-live-view');
+
+    if (!data.traces || !data.traces.length) {
+      empty.style.display = 'block';
+      liveView.style.display = 'none';
+      return;
+    }
+
+    empty.style.display = 'none';
+    liveView.style.display = 'block';
+    iterations.innerHTML = '';
+
+    for (const t of data.traces) {
+      const decision = t.decision || 'continue';
+      let borderClass = '';
+      let phaseClass = 'phase-think';
+      let phaseText = 'Continue';
+
+      if (decision === 'resolved') {
+        borderClass = ' resolved'; phaseClass = 'phase-resolved'; phaseText = 'Resolved';
+      } else if (decision === 'escalate') {
+        borderClass = ' escalation'; phaseClass = 'phase-escalate'; phaseText = 'Escalated';
+      } else if (decision === 'blocked') {
+        borderClass = ' blocked'; phaseClass = 'phase-escalate'; phaseText = 'Blocked';
+      }
+
+      const action = t.action || {};
+      const cmdOrQuery = action.cmd || action.query || '';
+
+      iterations.innerHTML += `
+        <div class="react-iteration${borderClass}">
+          <div class="react-iter-header">
+            <span class="iter-num">Iteration #${t.iteration}</span>
+            <span class="iter-phase ${phaseClass}">${phaseText}</span>
+          </div>
+          ${t.thought ? `<div class="react-thought">${escapeHtml(t.thought)}</div>` : ''}
+          ${action.tool ? `
+          <div class="react-action">
+            <span class="action-label">  Action: ${escapeHtml(action.tool || '?')}</span>
+            <div class="action-detail">
+              <span class="action-tag tag-tool">${escapeHtml(action.tool || '?')}</span>
+              <span class="action-tag tag-type">${escapeHtml(action.type || '?')}</span>
+              <span class="action-tag tag-risk">${escapeHtml(action.risk || '?')}</span>
+            </div>
+            ${cmdOrQuery ? `<div class="tag-cmd" style="margin-top:6px">${escapeHtml(cmdOrQuery)}</div>` : ''}
+          </div>` : ''}
+          ${t.exit_code !== null && t.exit_code !== undefined ? `
+          <div class="react-observation">
+            <span class="obs-label">  Observation</span>
+            <div class="obs-exit ${t.exit_code === 0 ? 'ok' : 'fail'}">exit_code: ${t.exit_code}</div>
+            ${t.stdout_snippet ? `<pre>${escapeHtml(t.stdout_snippet)}</pre>` : ''}
+            ${t.stderr_snippet ? `<pre style="border-left:3px solid var(--danger)">${escapeHtml(t.stderr_snippet)}</pre>` : ''}
+          </div>` : ''}
+        </div>`;
+    }
+
+    // Set status
+    const lastTrace = data.traces[data.traces.length - 1];
+    if (lastTrace.decision === 'resolved') setReactStatus('resolved', '已解决');
+    else if (lastTrace.decision === 'escalate') setReactStatus('escalated', '需人工介入');
+    else setReactStatus('running', `${data.total_iterations} 次迭代`);
+
+  } catch (e) {
+    console.error('loadReactTrace', e);
+  }
+}
+
+function switchToTab(tabName) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  const tab = document.querySelector(`[data-tab="${tabName}"]`);
+  if (tab) tab.classList.add('active');
+  const panel = document.getElementById('panel-' + tabName);
+  if (panel) panel.classList.add('active');
 }

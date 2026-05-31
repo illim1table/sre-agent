@@ -11,7 +11,7 @@ from typing import Optional
 
 import httpx
 
-from app.llm.base import LLMProvider
+from app.llm.base import LLMProvider, LLMResponse
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,52 @@ class OpenAICompatibleProvider(LLMProvider):
         extra_context["_tool_results"] = tool_results
         payload = self._build_payload(messages, policy, extra_context, system_prompt)
         return await self._call_api(payload)
+
+    async def generate_react(
+        self,
+        messages: list[dict],
+        policy: dict,
+        context: dict,
+        react_system_prompt: str,
+        tools: list[dict] | None = None,
+    ) -> LLMResponse:
+        """ReAct 循环专用的 function calling 调用。
+
+        发送 tools 定义给 LLM，解析返回的 content + tool_calls。
+        """
+        api_messages: list[dict] = []
+
+        # system prompt
+        sys_text = react_system_prompt
+        if policy:
+            sys_text += f"\n\n[当前策略约束]\n{self._format_policy(policy)}"
+        if context:
+            ctx_no_internal = {k: v for k, v in context.items() if not k.startswith("_")}
+            if ctx_no_internal:
+                sys_text += f"\n\n[当前上下文]\n{self._format_context(ctx_no_internal)}"
+        api_messages.append({"role": "system", "content": sys_text})
+
+        # history — ReAct format uses assistant for Thought/Action, user for Observation
+        for m in messages:
+            role = m.get("role", "user")
+            if role == "agent":
+                role = "assistant"
+            elif role not in ("user", "assistant", "system"):
+                role = "user"
+            api_messages.append({"role": role, "content": m.get("content", "")})
+
+        payload: dict = {
+            "model": self.model,
+            "messages": api_messages,
+            "temperature": 0.1,
+            "max_tokens": 2048,
+        }
+
+        if tools:
+            payload["tools"] = tools
+            # 不强制 tool_choice，让 LLM 自主决定何时调用工具 vs 输出 DECISION 文本
+
+        return await self._call_react_api(payload)
 
     # ── internal ──────────────────────────────────────────────────────
 
@@ -157,6 +203,65 @@ class OpenAICompatibleProvider(LLMProvider):
                 logger.warning("LLM returned empty content for model=%s", self.model)
 
             return content
+
+        except httpx.TimeoutException:
+            logger.error("LLM timeout for model=%s url=%s", self.model, safe_url)
+            raise LLMAPIError(f"请求超时 (>{self.timeout}s)", status=0)
+        except httpx.NetworkError as e:
+            logger.error("LLM network error for model=%s: %s", self.model, e)
+            raise LLMAPIError(f"网络错误: {e}", status=0)
+        except LLMAPIError:
+            raise
+        except Exception as e:
+            logger.error("LLM unexpected error for model=%s: %s", self.model, e)
+            raise LLMAPIError(f"未知错误: {e}", status=0)
+
+    async def _call_react_api(self, payload: dict) -> LLMResponse:
+        """发送 ReAct 请求并解析 function calling 响应。
+
+        与 _call_api 不同，此方法返回完整的 LLMResponse（含 tool_calls），
+        而非仅提取 content 文本。
+        """
+        if not self.api_key or not self.api_key.strip():
+            raise LLMAPIError("API Key 未配置", status=401)
+
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        safe_url = self._redact_url(url)
+        logger.info("LLM ReAct call: url=%s model=%s msg_count=%d has_tools=%s",
+                     safe_url, self.model, len(payload.get("messages", [])),
+                     bool(payload.get("tools")))
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+
+            if resp.status_code == 401:
+                raise LLMAPIError("API Key 无效或未配置 (401)", status=401)
+            if resp.status_code == 429:
+                raise LLMAPIError("API 速率限制 (429)，请稍后重试或切换 provider", status=429)
+            if resp.status_code >= 500:
+                raise LLMAPIError(f"远程服务异常 ({resp.status_code})", status=resp.status_code)
+
+            resp.raise_for_status()
+            data = resp.json()
+
+            choices = data.get("choices", [])
+            if not choices:
+                raise LLMAPIError("LLM 返回空 choices", status=0)
+
+            message = choices[0].get("message", {})
+            content = message.get("content", "") or ""
+            tool_calls = message.get("tool_calls") or None
+
+            if not content and not tool_calls:
+                logger.warning("LLM returned empty content and no tool_calls for model=%s", self.model)
+
+            return LLMResponse(content=content, tool_calls=tool_calls)
 
         except httpx.TimeoutException:
             logger.error("LLM timeout for model=%s url=%s", self.model, safe_url)

@@ -18,6 +18,7 @@ from app.api.command import router as command_router
 from app.api.tool_result import router as tool_result_router
 from app.api.sessions import router as sessions_router
 from app.api.llm_config import router as llm_config_router
+from app.api.react_chat import router as react_chat_router
 
 
 @asynccontextmanager
@@ -31,7 +32,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="SRE Agent Service",
     description="Kubernetes 集群智能故障处理助手（SRE Agent）后端服务",
-    version="0.2.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -46,6 +47,7 @@ app.include_router(command_router)
 app.include_router(tool_result_router)
 app.include_router(sessions_router)
 app.include_router(llm_config_router)
+app.include_router(react_chat_router)
 
 # ── 静态文件 (Web UI) ──
 _UI_DIR = os.path.join(os.path.dirname(__file__), "ui")

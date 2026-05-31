@@ -89,3 +89,24 @@ class Step(Base):
     created_at = Column(DateTime(timezone=True), default=_now)
 
     session = relationship("Session", back_populates="steps")
+
+
+class ReactTrace(Base):
+    """ReAct loop 中每一次 Think → Act → Observe 迭代的完整记录。"""
+    __tablename__ = "react_traces"
+
+    id = Column(String, primary_key=True, default=_uuid)
+    session_id = Column(String, ForeignKey("sessions.id"), nullable=False)
+    iteration = Column(Integer, nullable=False)
+    thought = Column(Text, default="")
+    action_type = Column(String, nullable=True)  # read | write | null (terminal)
+    action_tool = Column(String, nullable=True)  # kubectl | promql | logql | null
+    action_cmd = Column(Text, nullable=True)
+    action_query = Column(Text, nullable=True)
+    action_risk = Column(String, nullable=True)  # low | medium | high
+    exit_code = Column(Integer, nullable=True)
+    stdout_snippet = Column(Text, default="")
+    stderr_snippet = Column(Text, default="")
+    observation_summary = Column(Text, default="")
+    decision = Column(String, nullable=True)  # continue | escalate | resolved
+    created_at = Column(DateTime(timezone=True), default=_now)
